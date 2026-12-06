@@ -1,0 +1,32 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: inventory_reservation
+      POSTGRES_USER: inventory
+      # Demo-only credential for local Compose. Never reuse outside local dev.
+      POSTGRES_PASSWORD: inventory-demo-password
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inventory -d inventory_reservation"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  api:
+    build: .
+    environment:
+      # Demo-only local API key; change outside local dev.
+      API_KEY: demo-local-api-key
+      DATABASE_URL: postgresql+psycopg://inventory:inventory-demo-password@db:5432/inventory_reservation
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

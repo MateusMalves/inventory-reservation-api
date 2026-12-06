@@ -1,0 +1,22 @@
+[project]
+name = "inventory-reservation-api"
+version = "0.1.0"
+description = "Stock reservations with TTL expiry and no overselling under concurrency (FastAPI + SQLAlchemy)"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = ["postgres: PostgreSQL integration tests (need TEST_DATABASE_URL)"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+# FastAPI's Depends() in argument defaults is the framework's documented
+# dependency-injection idiom, not the mutable-default bug B008 targets.
+[tool.ruff.lint.per-file-ignores]
+"app/api.py" = ["B008"]
