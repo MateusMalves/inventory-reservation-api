@@ -163,7 +163,9 @@ def _claim_idempotency_key(
     """
     dialect = db.bind.dialect.name if db.bind is not None else ""
     insert = postgresql.insert if dialect == "postgresql" else sqlite.insert
-    result = db.execute(
+    # RETURNING, not rowcount: psycopg reports rowcount=-1 for
+    # INSERT ... ON CONFLICT DO NOTHING on PostgreSQL.
+    claimed = db.execute(
         insert(IdempotencyClaim)
         .values(
             idempotency_key=idempotency_key,
@@ -171,8 +173,9 @@ def _claim_idempotency_key(
             reservation_id=None,
         )
         .on_conflict_do_nothing(index_elements=["idempotency_key"])
-    )
-    if result.rowcount == 1:
+        .returning(IdempotencyClaim.idempotency_key)
+    ).first()
+    if claimed is not None:
         return None  # we own the key
 
     claim = db.get(IdempotencyClaim, idempotency_key)
