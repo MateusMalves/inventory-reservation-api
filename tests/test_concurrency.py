@@ -138,14 +138,43 @@ def test_duplicate_key_race_different_payload_conflicts(session_factory, db):
 
 
 def test_duplicate_key_race_across_skus_conflicts(session_factory, db):
-    """Same key against different SKUs: claim serializes on the key,
-    so the loser conflicts even though its SKU has no stock at all
-    (stock evaluation must not pre-empt key resolution)."""
+    """Same key against different SKUs, winner committed first.
+
+    Synchronized so SKU-A's reservation is confirmed before SKU-B is
+    released: B (no stock at all, different payload because the SKU is
+    part of the fingerprint) must then get 409 idempotency_conflict,
+    never insufficient_stock -- key resolution precedes stock checks
+    once a committed winner exists.
+
+    The unsynchronized ordering is different and legitimate: if B
+    claimed the key first and failed on stock, it would release the
+    claim (no winner existed yet) and A could then claim and win.
+    That case is not what this test asserts.
+    """
     services.create_product(db, sku="SKU-A", name="A", initial_stock=5)
     services.create_product(db, sku="SKU-B", name="B", initial_stock=0)
-    outcomes = _race_same_key(
-        session_factory,
-        [
+
+    winner_committed = threading.Event()
+    outcomes = {}
+
+    def attempt(name, kwargs, wait_for_winner=False):
+        session = session_factory()
+        try:
+            if wait_for_winner:
+                assert winner_committed.wait(timeout=10)
+            reservation, created = services.create_reservation(session, **kwargs)
+            outcomes[name] = ("ok", reservation.id, created)
+        except ApiError as exc:
+            outcomes[name] = ("error", exc.status_code, exc.code)
+        finally:
+            session.close()
+            if not wait_for_winner:
+                winner_committed.set()
+
+    first = threading.Thread(
+        target=attempt,
+        args=(
+            "a",
             dict(
                 sku="SKU-A",
                 quantity=5,
@@ -153,6 +182,12 @@ def test_duplicate_key_race_across_skus_conflicts(session_factory, db):
                 customer_reference=None,
                 idempotency_key="cross-sku",
             ),
+        ),
+    )
+    second = threading.Thread(
+        target=attempt,
+        args=(
+            "b",
             dict(
                 sku="SKU-B",
                 quantity=5,
@@ -160,22 +195,60 @@ def test_duplicate_key_race_across_skus_conflicts(session_factory, db):
                 customer_reference=None,
                 idempotency_key="cross-sku",
             ),
-        ],
+        ),
+        kwargs={"wait_for_winner": True},
     )
-    # Whichever wins the claim: if A wins, B conflicts; if B wins the
-    # claim it fails on stock, releases the claim, and A then succeeds.
-    # Either way exactly one reservation exists and no outcome is a
-    # spurious success; insufficient_stock may only appear for the
-    # claim owner itself, never masking a committed winner.
+    second.start()
+    first.start()
+    first.join(timeout=30)
+    second.join(timeout=30)
+
+    assert outcomes["a"][0] == "ok", outcomes
+    assert outcomes["a"][2] is True  # A created the reservation
+    assert outcomes["b"] == ("error", 409, "idempotency_conflict"), outcomes
+
     db.expire_all()
     reservations = db.scalars(select(Reservation)).all()
     assert len(reservations) == 1
     assert reservations[0].quantity == 5
     product_a = db.scalar(select(Product).where(Product.sku == "SKU-A"))
     assert product_a.stock_reserved == 5
-    assert sorted(o[0] for o in outcomes) == ["error", "ok"], outcomes
-    error = next(o for o in outcomes if o[0] == "error")
-    assert error[1] in ("idempotency_conflict", "insufficient_stock")
+    product_b = db.scalar(select(Product).where(Product.sku == "SKU-B"))
+    assert product_b.stock_reserved == 0
+
+
+def test_duplicate_key_released_when_first_claim_fails_on_stock(session_factory, db):
+    """Legitimate ordering: SKU-B claims the key first, fails on stock
+    and releases the claim (no winner existed), so SKU-A can then
+    claim the same key and succeed."""
+    services.create_product(db, sku="SKU-A", name="A", initial_stock=5)
+    services.create_product(db, sku="SKU-B", name="B", initial_stock=0)
+
+    first = session_factory()
+    with pytest.raises(ApiError) as excinfo:
+        services.create_reservation(
+            first,
+            sku="SKU-B",
+            quantity=5,
+            ttl_seconds=900,
+            customer_reference=None,
+            idempotency_key="cross-sku-released",
+        )
+    assert excinfo.value.code == "insufficient_stock"
+    first.close()
+
+    second = session_factory()
+    reservation, created = services.create_reservation(
+        second,
+        sku="SKU-A",
+        quantity=5,
+        ttl_seconds=900,
+        customer_reference=None,
+        idempotency_key="cross-sku-released",
+    )
+    assert created is True
+    assert reservation.quantity == 5
+    second.close()
 
 
 def test_concurrent_transitions_have_one_winner(session_factory, db):
