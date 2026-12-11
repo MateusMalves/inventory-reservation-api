@@ -11,7 +11,7 @@ import os
 import threading
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.orm import sessionmaker
 
 from app import services
@@ -35,9 +35,14 @@ def pg_session_factory():
     engine = make_engine(TEST_DATABASE_URL)
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     session = factory()
-    session.execute(delete(StockMovement))
-    session.execute(delete(Reservation))
-    session.execute(delete(Product))
+    # TRUNCATE bypasses the append-only row triggers (test reset only;
+    # UPDATE/DELETE on stock_movements are rejected, tested below).
+    session.execute(
+        text(
+            "TRUNCATE stock_movements, idempotency_claims, reservations, "
+            "products RESTART IDENTITY CASCADE"
+        )
+    )
     session.commit()
     session.close()
     yield factory
@@ -128,4 +133,114 @@ def test_postgres_duplicate_key_race_replays(pg_session_factory):
     db = pg_session_factory()
     product = db.scalar(select(Product).where(Product.sku == "SKU-PG"))
     assert product.stock_reserved == 2  # held once
+    db.close()
+
+
+def _pg_race(pg_session_factory, attempts):
+    barrier = threading.Barrier(len(attempts))
+    outcomes = []
+    lock = threading.Lock()
+
+    def attempt(kwargs):
+        session = pg_session_factory()
+        try:
+            barrier.wait(timeout=10)
+            reservation, created = services.create_reservation(session, **kwargs)
+            outcome = ("ok", reservation.id, created)
+        except ApiError as exc:
+            outcome = ("error", exc.code, None)
+        finally:
+            session.close()
+        with lock:
+            outcomes.append(outcome)
+
+    threads = [threading.Thread(target=attempt, args=(kw,)) for kw in attempts]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    return outcomes
+
+
+def test_postgres_duplicate_key_race_for_last_units_replays(pg_session_factory):
+    """Exact stock: same key reserving the last 5 units concurrently.
+    Loser replays the winner instead of insufficient_stock."""
+    db = pg_session_factory()
+    services.create_product(db, sku="SKU-PG", name="Widget", initial_stock=5)
+    db.close()
+
+    attempt = dict(
+        sku="SKU-PG",
+        quantity=5,
+        ttl_seconds=900,
+        customer_reference=None,
+        idempotency_key="pg-last-units",
+    )
+    outcomes = _pg_race(pg_session_factory, [attempt, dict(attempt)])
+    assert sorted(o[0] for o in outcomes) == ["ok", "ok"], outcomes
+    assert outcomes[0][1] == outcomes[1][1]
+    assert sorted(o[2] for o in outcomes) == [False, True]
+
+    db = pg_session_factory()
+    product = db.scalar(select(Product).where(Product.sku == "SKU-PG"))
+    assert product.stock_reserved == 5
+    assert len(db.scalars(select(Reservation)).all()) == 1
+    db.close()
+
+
+def test_postgres_duplicate_key_different_payload_conflicts(pg_session_factory):
+    db = pg_session_factory()
+    services.create_product(db, sku="SKU-PG", name="Widget", initial_stock=5)
+    db.close()
+
+    outcomes = _pg_race(
+        pg_session_factory,
+        [
+            dict(
+                sku="SKU-PG",
+                quantity=5,
+                ttl_seconds=900,
+                customer_reference=None,
+                idempotency_key="pg-dup-diff",
+            ),
+            dict(
+                sku="SKU-PG",
+                quantity=4,
+                ttl_seconds=900,
+                customer_reference=None,
+                idempotency_key="pg-dup-diff",
+            ),
+        ],
+    )
+    assert sorted(o[0] for o in outcomes) == ["error", "ok"], outcomes
+    error = next(o for o in outcomes if o[0] == "error")
+    assert error[1] == "idempotency_conflict"
+
+
+def test_postgres_ledger_is_append_only(pg_session_factory):
+    from sqlalchemy.exc import IntegrityError
+
+    db = pg_session_factory()
+    services.create_product(db, sku="SKU-PG", name="Widget", initial_stock=10)
+    movement = db.scalars(select(StockMovement)).first()
+    assert movement is not None
+
+    with pytest.raises(IntegrityError):
+        db.execute(
+            update(StockMovement)
+            .where(StockMovement.id == movement.id)
+            .values(delta_on_hand=999)
+        )
+        db.commit()
+    db.rollback()
+
+    with pytest.raises(IntegrityError):
+        db.execute(delete(StockMovement).where(StockMovement.id == movement.id))
+        db.commit()
+    db.rollback()
+
+    db.expire_all()
+    rows = db.scalars(select(StockMovement)).all()
+    assert len(rows) == 1
+    assert rows[0].delta_on_hand == 10
     db.close()

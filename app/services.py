@@ -8,11 +8,13 @@ Concurrency strategy (the point of this project):
   Python check-then-act sequence, decides who gets the last units.
   On PostgreSQL the product row is additionally locked with
   SELECT ... FOR UPDATE when read for a mutation.
-* Idempotent creation: unique idempotency key + request fingerprint.
-  Check-then-insert races are resolved by catching IntegrityError,
-  rolling back (which also undoes the stock hold), re-reading the
-  winner and comparing fingerprints: same payload replays, different
-  payload is a 409.
+* Idempotent creation: the Idempotency-Key is claimed atomically
+  (INSERT ... ON CONFLICT DO NOTHING into idempotency_claims) as the
+  first write, before stock is evaluated. A concurrent duplicate
+  blocks on the claim's primary key until the winner commits or rolls
+  back, then resolves as replay/conflict -- never as
+  insufficient_stock, even when the winner took the last units or the
+  same key is reused against a different SKU.
 * State transitions: conditional UPDATE ... WHERE status = 'ACTIVE',
   so concurrent confirm/release/expire has exactly one winner.
 * Every stock change writes a ledger row in the same transaction.
@@ -25,12 +27,14 @@ import json
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select, update
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.errors import ApiError
 from app.models import (
+    IdempotencyClaim,
     MovementType,
     Product,
     Reservation,
@@ -144,6 +148,62 @@ def _resolve_existing(
     return existing
 
 
+def _claim_idempotency_key(
+    db: Session, idempotency_key: str, fingerprint: str
+) -> Reservation | None:
+    """Atomically claim the key before any stock evaluation.
+
+    Returns None when this transaction owns the claim and should
+    proceed to create the reservation. Returns the winner's reservation
+    for a replay, and raises 409 idempotency_conflict for a different
+    payload. A concurrent uncommitted claim makes the INSERT wait
+    (PostgreSQL speculative insertion / SQLite writer lock) until the
+    winner commits or rolls back, so the resolution below always sees
+    the final state of the key.
+    """
+    dialect = db.bind.dialect.name if db.bind is not None else ""
+    insert = postgresql.insert if dialect == "postgresql" else sqlite.insert
+    result = db.execute(
+        insert(IdempotencyClaim)
+        .values(
+            idempotency_key=idempotency_key,
+            request_fingerprint=fingerprint,
+            reservation_id=None,
+        )
+        .on_conflict_do_nothing(index_elements=["idempotency_key"])
+    )
+    if result.rowcount == 1:
+        return None  # we own the key
+
+    claim = db.get(IdempotencyClaim, idempotency_key)
+    if claim is None:
+        # Winner rolled back between conflict and read (only possible
+        # outside the wait semantics above); treat as unclaimed by
+        # resolving against reservations, else let caller retry path
+        # fall through to creation via a fresh claim attempt.
+        return _resolve_existing(db, idempotency_key, fingerprint)
+    if claim.request_fingerprint != fingerprint:
+        raise ApiError(
+            409,
+            "idempotency_conflict",
+            "Idempotency-Key was already used with a different payload",
+        )
+    if claim.reservation_id is not None:
+        reservation = db.get(Reservation, claim.reservation_id)
+        if reservation is not None:
+            return reservation
+    # Committed claim without a reservation should not exist (they
+    # commit together); fall back to the reservation lookup.
+    winner = _resolve_existing(db, idempotency_key, fingerprint)
+    if winner is None:
+        raise ApiError(
+            409,
+            "idempotency_conflict",
+            "Idempotency-Key was already used with a different payload",
+        )
+    return winner
+
+
 def create_reservation(
     db: Session,
     *,
@@ -166,62 +226,82 @@ def create_reservation(
         }
     )
 
-    existing = _resolve_existing(db, idempotency_key, fingerprint)
-    if existing is not None:
-        return existing, False
+    # Claim first: replay/conflict resolution precedes stock checks, so
+    # a duplicate racing for the last units replays the winner instead
+    # of failing with insufficient_stock.
+    replay = _claim_idempotency_key(db, idempotency_key, fingerprint)
+    if replay is not None:
+        return replay, False
 
-    product = get_product(db, sku, for_update=True)
-
-    # Atomic conditional hold: the WHERE clause is the oversell guard.
-    result = db.execute(
-        update(Product)
-        .where(
-            Product.id == product.id,
-            Product.stock_on_hand - Product.stock_reserved >= quantity,
-        )
-        .values(
-            stock_reserved=Product.stock_reserved + quantity,
-            updated_at=now,
-        )
-    )
-    if result.rowcount == 0:
-        db.rollback()
-        raise ApiError(
-            409,
-            "insufficient_stock",
-            f"not enough available stock for {sku!r}",
-        )
-
-    reservation = Reservation(
-        product_id=product.id,
-        quantity=quantity,
-        status=ReservationStatus.ACTIVE,
-        customer_reference=customer_reference,
-        idempotency_key=idempotency_key,
-        request_fingerprint=fingerprint,
-        expires_at=now + timedelta(seconds=ttl),
-    )
-    db.add(reservation)
     try:
-        db.flush()  # unique idempotency key is enforced here
-    except IntegrityError:
-        # Lost a concurrent duplicate-creation race. Rollback undoes our
-        # stock hold too; then resolve against the winner.
-        db.rollback()
-        winner = _resolve_existing(db, idempotency_key, fingerprint)
-        if winner is None:
-            raise
-        return winner, False
+        product = get_product(db, sku, for_update=True)
 
-    db.refresh(product)
-    _record_movement(
-        db,
-        product,
-        MovementType.RESERVE,
-        delta_reserved=quantity,
-        reservation_id=reservation.id,
-    )
-    db.commit()
+        # Atomic conditional hold: the WHERE clause is the oversell guard.
+        result = db.execute(
+            update(Product)
+            .where(
+                Product.id == product.id,
+                Product.stock_on_hand - Product.stock_reserved >= quantity,
+            )
+            .values(
+                stock_reserved=Product.stock_reserved + quantity,
+                updated_at=now,
+            )
+        )
+        if result.rowcount == 0:
+            db.rollback()  # releases the claim: a later retry may succeed
+            # Belt and braces for legacy rows without a claim: if a
+            # reservation with this key exists, it wins over the
+            # insufficient-stock error.
+            winner = _resolve_existing(db, idempotency_key, fingerprint)
+            if winner is not None:
+                return winner, False
+            raise ApiError(
+                409,
+                "insufficient_stock",
+                f"not enough available stock for {sku!r}",
+            )
+
+        reservation = Reservation(
+            product_id=product.id,
+            quantity=quantity,
+            status=ReservationStatus.ACTIVE,
+            customer_reference=customer_reference,
+            idempotency_key=idempotency_key,
+            request_fingerprint=fingerprint,
+            expires_at=now + timedelta(seconds=ttl),
+        )
+        db.add(reservation)
+        try:
+            db.flush()  # unique idempotency key is enforced here
+        except IntegrityError:
+            # Legacy reservation without a claim won the key. Rollback
+            # undoes our stock hold and claim; resolve against winner.
+            db.rollback()
+            winner = _resolve_existing(db, idempotency_key, fingerprint)
+            if winner is None:
+                raise
+            return winner, False
+
+        # Link claim -> reservation; both commit atomically, so a
+        # committed claim always points at its reservation.
+        db.execute(
+            update(IdempotencyClaim)
+            .where(IdempotencyClaim.idempotency_key == idempotency_key)
+            .values(reservation_id=reservation.id)
+        )
+        db.refresh(product)
+        _record_movement(
+            db,
+            product,
+            MovementType.RESERVE,
+            delta_reserved=quantity,
+            reservation_id=reservation.id,
+        )
+        db.commit()
+    except ApiError:
+        db.rollback()  # never leave a dangling claim behind
+        raise
     db.refresh(reservation)
     return reservation, True
 

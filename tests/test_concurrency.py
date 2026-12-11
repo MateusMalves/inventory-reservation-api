@@ -5,7 +5,6 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select, update
-from sqlalchemy.orm import Session
 
 from app import services
 from app.errors import ApiError
@@ -56,87 +55,127 @@ def test_concurrent_reservations_never_oversell(session_factory, db):
     assert product.stock_available == 0
 
 
-def _blind_first_lookup(monkeypatch):
-    """Make the first Session.scalar call return None.
+def _race_same_key(session_factory, attempts):
+    """Run create_reservation attempts concurrently; collect outcomes."""
+    barrier = threading.Barrier(len(attempts))
+    outcomes = []
+    lock = threading.Lock()
 
-    Simulates the loser of a duplicate-creation race: its idempotency
-    lookup ran before the winner committed, so it saw no existing row.
-    """
-    real_scalar = Session.scalar
-    calls = {"count": 0}
+    def attempt(kwargs):
+        session = session_factory()
+        try:
+            barrier.wait(timeout=10)
+            reservation, created = services.create_reservation(session, **kwargs)
+            outcome = ("ok", reservation.id, created)
+        except ApiError as exc:
+            outcome = ("error", exc.code, None)
+        finally:
+            session.close()
+        with lock:
+            outcomes.append(outcome)
 
-    def fake_scalar(self, statement, *args, **kwargs):
-        calls["count"] += 1
-        if calls["count"] == 1:
-            return None
-        return real_scalar(self, statement, *args, **kwargs)
+    threads = [threading.Thread(target=attempt, args=(kw,)) for kw in attempts]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    return outcomes
 
-    monkeypatch.setattr(Session, "scalar", fake_scalar)
 
-
-def test_concurrent_duplicate_key_replays_winner(session_factory, db, monkeypatch):
-    services.create_product(db, sku="SKU-1", name="Widget", initial_stock=10)
-    winner, created = services.create_reservation(
-        db,
+def test_duplicate_key_race_for_last_units_replays(session_factory, db):
+    """Regression: two simultaneous requests, same key, reserving the
+    last 5 units. The loser must replay the winner (200), not fail
+    with insufficient_stock just because the winner took the stock."""
+    services.create_product(db, sku="SKU-1", name="Widget", initial_stock=5)
+    attempt = dict(
         sku="SKU-1",
-        quantity=2,
+        quantity=5,
         ttl_seconds=900,
         customer_reference=None,
-        idempotency_key="dup-key",
+        idempotency_key="last-units",
     )
-    assert created
+    outcomes = _race_same_key(session_factory, [attempt, dict(attempt)])
 
-    loser_session = session_factory()
-    _blind_first_lookup(monkeypatch)
-    replay, created_again = services.create_reservation(
-        loser_session,
-        sku="SKU-1",
-        quantity=2,
-        ttl_seconds=900,
-        customer_reference=None,
-        idempotency_key="dup-key",
-    )
-    assert not created_again
-    assert replay.id == winner.id
+    assert sorted(o[0] for o in outcomes) == ["ok", "ok"], outcomes
+    assert outcomes[0][1] == outcomes[1][1]  # same reservation
+    assert sorted(o[2] for o in outcomes) == [False, True]  # one replay
 
-    # The loser's stock hold was rolled back: reserved exactly once.
     db.expire_all()
     product = db.scalar(select(Product).where(Product.sku == "SKU-1"))
-    assert product.stock_reserved == 2
+    assert product.stock_reserved == 5  # held exactly once
     assert len(db.scalars(select(Reservation)).all()) == 1
-    loser_session.close()
 
 
-def test_concurrent_duplicate_key_different_payload_conflicts(
-    session_factory, db, monkeypatch
-):
-    services.create_product(db, sku="SKU-1", name="Widget", initial_stock=10)
-    services.create_reservation(
-        db,
-        sku="SKU-1",
-        quantity=2,
-        ttl_seconds=900,
-        customer_reference=None,
-        idempotency_key="dup-key",
+def test_duplicate_key_race_different_payload_conflicts(session_factory, db):
+    """Same key, different payload, racing for the last units: the
+    loser gets idempotency_conflict, not insufficient_stock."""
+    services.create_product(db, sku="SKU-1", name="Widget", initial_stock=5)
+    outcomes = _race_same_key(
+        session_factory,
+        [
+            dict(
+                sku="SKU-1",
+                quantity=5,
+                ttl_seconds=900,
+                customer_reference=None,
+                idempotency_key="dup-key",
+            ),
+            dict(
+                sku="SKU-1",
+                quantity=4,
+                ttl_seconds=900,
+                customer_reference=None,
+                idempotency_key="dup-key",
+            ),
+        ],
     )
-
-    loser_session = session_factory()
-    _blind_first_lookup(monkeypatch)
-    with pytest.raises(ApiError) as excinfo:
-        services.create_reservation(
-            loser_session,
-            sku="SKU-1",
-            quantity=3,
-            ttl_seconds=900,
-            customer_reference=None,
-            idempotency_key="dup-key",
-        )
-    assert excinfo.value.code == "idempotency_conflict"
+    assert sorted(o[0] for o in outcomes) == ["error", "ok"], outcomes
+    error = next(o for o in outcomes if o[0] == "error")
+    assert error[1] == "idempotency_conflict"
 
     db.expire_all()
-    product = db.scalar(select(Product).where(Product.sku == "SKU-1"))
-    assert product.stock_reserved == 2
-    loser_session.close()
+    assert len(db.scalars(select(Reservation)).all()) == 1
+
+
+def test_duplicate_key_race_across_skus_conflicts(session_factory, db):
+    """Same key against different SKUs: claim serializes on the key,
+    so the loser conflicts even though its SKU has no stock at all
+    (stock evaluation must not pre-empt key resolution)."""
+    services.create_product(db, sku="SKU-A", name="A", initial_stock=5)
+    services.create_product(db, sku="SKU-B", name="B", initial_stock=0)
+    outcomes = _race_same_key(
+        session_factory,
+        [
+            dict(
+                sku="SKU-A",
+                quantity=5,
+                ttl_seconds=900,
+                customer_reference=None,
+                idempotency_key="cross-sku",
+            ),
+            dict(
+                sku="SKU-B",
+                quantity=5,
+                ttl_seconds=900,
+                customer_reference=None,
+                idempotency_key="cross-sku",
+            ),
+        ],
+    )
+    # Whichever wins the claim: if A wins, B conflicts; if B wins the
+    # claim it fails on stock, releases the claim, and A then succeeds.
+    # Either way exactly one reservation exists and no outcome is a
+    # spurious success; insufficient_stock may only appear for the
+    # claim owner itself, never masking a committed winner.
+    db.expire_all()
+    reservations = db.scalars(select(Reservation)).all()
+    assert len(reservations) == 1
+    assert reservations[0].quantity == 5
+    product_a = db.scalar(select(Product).where(Product.sku == "SKU-A"))
+    assert product_a.stock_reserved == 5
+    assert sorted(o[0] for o in outcomes) == ["error", "ok"], outcomes
+    error = next(o for o in outcomes if o[0] == "error")
+    assert error[1] in ("idempotency_conflict", "insufficient_stock")
 
 
 def test_concurrent_transitions_have_one_winner(session_factory, db):

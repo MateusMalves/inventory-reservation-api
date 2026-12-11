@@ -18,7 +18,7 @@ This project avoids check-then-act everywhere it matters:
 | Race | Guard |
 | --- | --- |
 | Two reservations for the last units | Single atomic conditional `UPDATE ... SET stock_reserved = stock_reserved + :qty WHERE stock_on_hand - stock_reserved >= :qty`. Rowcount 0 means insufficient stock. The database decides. |
-| Duplicate creation (same `Idempotency-Key`) | Unique key + SHA-256 request fingerprint. The loser of the race gets `IntegrityError`, rolls back (undoing its stock hold), re-reads the winner: same payload replays the original (200), different payload is 409. |
+| Duplicate creation (same `Idempotency-Key`) | The key is claimed atomically (`INSERT ... ON CONFLICT DO NOTHING` into `idempotency_claims`) as the first write, before stock is evaluated. A concurrent duplicate waits on the claim until the winner commits or rolls back, then resolves by SHA-256 fingerprint: same payload replays the original (200) — even when the winner took the last units — different payload is 409 `idempotency_conflict`. Serializing on the key (not the product row) makes this hold across SKUs too. |
 | Confirm vs release vs expire | Conditional transition `UPDATE ... WHERE status = 'ACTIVE'`. Exactly one wins; the loser gets 409 `invalid_state`. |
 | Concurrent expiry sweeps | Each expiry is the same conditional transition, so stock is released at most once. Sweep is idempotent. |
 | Counter invariants | DB `CHECK` constraints: `0 <= stock_reserved <= stock_on_hand`, positive quantities, non-negative ledger balances. |
@@ -27,8 +27,9 @@ On PostgreSQL, product rows are additionally locked with
 `SELECT ... FOR UPDATE` when read for a mutation.
 
 Tests include real thread races (10 threads, 5 units, exactly 5 win),
-deterministic simulations of the duplicate-key interleaving, stale-session
-transition races, and concurrent expiry sweeps. A PostgreSQL integration
+duplicate-key races for the exact last units (loser replays, never
+`insufficient_stock`), cross-SKU key races, stale-session transition
+races, and concurrent expiry sweeps. A PostgreSQL integration
 suite (gated by `TEST_DATABASE_URL`) runs the same races against real
 row locks in CI.
 
@@ -41,7 +42,14 @@ row locks in CI.
 - **StockMovement** — append-only ledger: type
   (`RESTOCK/RESERVE/CONFIRM/RELEASE/EXPIRE`), signed deltas, and the
   balances after each change. Summing deltas per product reproduces the
-  counters; a test asserts the full balance chain.
+  counters; a test asserts the full balance chain. Append-only is
+  enforced by the database, not just the app: `BEFORE UPDATE OR DELETE`
+  triggers reject mutation on both PostgreSQL (plpgsql, migration
+  0002) and SQLite (`RAISE(ABORT)`, migration 0002 and the `create_all`
+  path). Tests attempt UPDATE/DELETE (ORM and raw SQL) and assert
+  rejection. Triggers do not stop a privileged user from `TRUNCATE`,
+  dropping the trigger, or inserting forged rows — that is a
+  permissions boundary, documented as such.
 
 Confirming an already-expired reservation expires it (releasing the
 hold) and returns 409 `reservation_expired` instead of settling stale

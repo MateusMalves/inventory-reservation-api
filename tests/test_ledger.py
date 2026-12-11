@@ -75,3 +75,43 @@ def test_movements_pagination(client, make_product):
     assert page["total"] == 4
     assert len(page["items"]) == 2
     assert page["items"][-1]["balance_on_hand_after"] == 4
+
+
+def test_ledger_rows_cannot_be_updated_or_deleted(client, make_product, db):
+    """Append-only is enforced by database triggers, not just app code."""
+    import pytest
+    from sqlalchemy import delete, text
+    from sqlalchemy.exc import IntegrityError
+
+    make_product(stock=10)
+    movement = db.scalars(select(StockMovement)).first()
+    assert movement is not None
+
+    with pytest.raises(IntegrityError):
+        db.execute(
+            update(StockMovement)
+            .where(StockMovement.id == movement.id)
+            .values(delta_on_hand=999)
+        )
+        db.commit()
+    db.rollback()
+
+    with pytest.raises(IntegrityError):
+        db.execute(delete(StockMovement).where(StockMovement.id == movement.id))
+        db.commit()
+    db.rollback()
+
+    # Raw SQL is rejected too.
+    with pytest.raises(IntegrityError):
+        db.execute(text("UPDATE stock_movements SET reason = 'tampered'"))
+        db.commit()
+    db.rollback()
+    with pytest.raises(IntegrityError):
+        db.execute(text("DELETE FROM stock_movements"))
+        db.commit()
+    db.rollback()
+
+    db.expire_all()
+    rows = db.scalars(select(StockMovement)).all()
+    assert len(rows) == 1
+    assert rows[0].delta_on_hand == 10

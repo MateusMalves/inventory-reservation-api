@@ -12,10 +12,12 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    event,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
+from app.db_guards import install_ledger_guard
 
 
 def utcnow() -> datetime:
@@ -114,13 +116,41 @@ class Reservation(Base):
     product: Mapped[Product] = relationship(back_populates="reservations")
 
 
+class IdempotencyClaim(Base):
+    """Atomic claim on an Idempotency-Key, taken before stock is checked.
+
+    Inserting the claim is the first write of create_reservation, in the
+    same transaction as the reservation it will point to. A concurrent
+    request with the same key blocks on the unique primary key until the
+    winner commits or rolls back: on commit it resolves as replay (same
+    fingerprint) or 409 conflict (different fingerprint) *before* any
+    stock evaluation, so it can never be misreported as
+    insufficient_stock; on rollback (e.g. winner had no stock) the
+    claim vanishes and the waiter proceeds as the new owner. This holds
+    across SKUs because the dispute is serialized on the key itself,
+    not on a product row.
+    """
+
+    __tablename__ = "idempotency_claims"
+
+    idempotency_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    request_fingerprint: Mapped[str] = mapped_column(String(64))
+    reservation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("reservations.id"), nullable=True, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow
+    )
+
+
 class StockMovement(Base):
     """Append-only stock ledger / audit trail.
 
     Every stock change writes one row in the same transaction as the
     counter update, with signed deltas and the balances after the
     change. Summing the deltas per product must reproduce the current
-    counters; tests assert that.
+    counters; tests assert that. UPDATE/DELETE are rejected by
+    database triggers (app.db_guards), not just by application code.
     """
 
     __tablename__ = "stock_movements"
@@ -153,3 +183,10 @@ class StockMovement(Base):
     )
 
     product: Mapped[Product] = relationship(back_populates="movements")
+
+
+@event.listens_for(StockMovement.__table__, "after_create")
+def _install_ledger_guard_on_create(target, connection, **kwargs) -> None:
+    """create_all path (SQLite local/tests) gets the same triggers the
+    Alembic migration installs on PostgreSQL."""
+    install_ledger_guard(connection)
